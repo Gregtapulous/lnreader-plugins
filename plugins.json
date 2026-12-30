@@ -1,0 +1,11 @@
+[
+  {
+    "id": "kjNovels",
+    "name": "KJNovels",
+    "site": "https://kjnovels.com",
+    "lang": "English",
+    "version": "0.1.0",
+    "url": "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/lnreader-custom-plugins/main/kjNovels.js",
+    "iconUrl": "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/lnreader-custom-plugins/main/icon.png"
+  }
+]
