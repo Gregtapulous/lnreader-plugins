@@ -3,6 +3,7 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { defaultCover } from '@libs/defaultCover';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 
 /**
  * KJNovels is a Next.js site.
@@ -13,13 +14,17 @@ import { NovelStatus } from '@libs/novelStatus';
  *                 from the public `/sitemap.xml` instead.
  * - Chapter page: the text is inside `article`. The newest chapters are for
  *                 patrons and show a sign-in notice instead of an `article`.
+ *
+ * Nothing in the listings marks patron chapters, so the newest chapter pages
+ * are checked and only free chapters are listed. The last free chapter is
+ * remembered, so a later update usually checks a single page.
  */
 class KJNovels implements Plugin.PluginBase {
   id = 'kjnovels';
   name = 'KJNovels';
   icon = 'src/en/kjnovels/icon.png';
   site = 'https://kjnovels.com';
-  version = '1.0.0';
+  version = '1.1.0';
 
   private covers: Record<string, string> = {};
 
@@ -183,6 +188,87 @@ class KJNovels implements Plugin.PluginBase {
     return chapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
   }
 
+  private isPatronPage($: ReturnType<typeof parseHTML>): boolean {
+    return (
+      !$('article').length &&
+      /exclusive content for|sign in to access this content/i.test(
+        $('main').text(),
+      )
+    );
+  }
+
+  private async isFree(chapter: Plugin.ChapterItem): Promise<boolean> {
+    const $ = parseHTML(await this.fetchText(this.site + chapter.path));
+    if ($('article').length) return true;
+    if (this.isPatronPage($)) return false;
+    // Never guess: a wrong answer would hide free chapters or list locked ones.
+    throw new Error('KJNovels: could not tell if a chapter is free.');
+  }
+
+  /** Drops patron chapters, which are always the newest numbered ones. */
+  private async onlyFree(
+    chapters: Plugin.ChapterItem[],
+    novelPath: string,
+  ): Promise<Plugin.ChapterItem[]> {
+    const numberOf = (chapter: Plugin.ChapterItem) =>
+      chapter.chapterNumber || 0;
+    const isWhole = (chapter: Plugin.ChapterItem) =>
+      numberOf(chapter) % 1 === 0;
+    const whole = chapters.filter(isWhole);
+
+    // `free` is the last index known to be free, `locked` the first one known
+    // to be locked.
+    const key = 'lastFree:' + novelPath;
+    const saved = storage.get(key) as number | undefined;
+    let free = -1;
+    let locked = whole.length;
+    if (typeof saved === 'number') {
+      whole.forEach((chapter, index) => {
+        if (numberOf(chapter) <= saved) free = index;
+      });
+      // Usually nothing, or only the next chapter, was unlocked since.
+      for (let step = 1; free + 1 < locked; step *= 2) {
+        const index = Math.min(free + step, locked - 1);
+        if (await this.isFree(whole[index])) free = index;
+        else {
+          locked = index;
+          break;
+        }
+      }
+    } else {
+      // Search back from the newest chapter in growing steps.
+      for (let step = 1; locked > 0; step = step === 1 ? 8 : step * 2) {
+        const index = Math.max(locked - step, 0);
+        if (await this.isFree(whole[index])) {
+          free = index;
+          break;
+        }
+        locked = index;
+      }
+    }
+    while (locked - free > 1) {
+      const middle = Math.floor((free + locked) / 2);
+      if (await this.isFree(whole[middle])) free = middle;
+      else locked = middle;
+    }
+    const lastFree = free < 0 ? 0 : numberOf(whole[free]);
+    if (free >= 0) storage.set(key, lastFree);
+
+    // Notices such as 314.1 do not follow the order, so check newer ones.
+    const result: Plugin.ChapterItem[] = [];
+    for (const chapter of chapters) {
+      if (isWhole(chapter)) {
+        if (free >= 0 && numberOf(chapter) <= lastFree) result.push(chapter);
+      } else if (
+        (free >= 0 && numberOf(chapter) < lastFree) ||
+        (await this.isFree(chapter))
+      ) {
+        result.push(chapter);
+      }
+    }
+    return result;
+  }
+
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const path = this.toPath(novelPath);
     const html = await this.fetchText(this.site + path);
@@ -241,7 +327,10 @@ class KJNovels implements Plugin.PluginBase {
         .map(el => this.clean($(el).text()))
         .join(','),
       status: badge ? statuses[badge] : NovelStatus.Unknown,
-      chapters: this.parseChapters(sitemap, html, path),
+      chapters: await this.onlyFree(
+        this.parseChapters(sitemap, html, path),
+        path,
+      ),
     };
   }
 
@@ -254,9 +343,7 @@ class KJNovels implements Plugin.PluginBase {
     const article = $('article').first();
     if (!article.length) {
       throw new Error(
-        /exclusive content for|sign in to access this content/i.test(
-          $('main').text(),
-        )
+        this.isPatronPage($)
           ? 'This chapter is only for KJNovels patrons right now.'
           : 'KJNovels: the chapter text could not be found.',
       );
